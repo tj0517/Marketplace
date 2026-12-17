@@ -1,0 +1,85 @@
+# Lekcjo.pl — Deploy DB (wzór: Seaclouds i FjordAnglers)
+#
+# Migracje trafiają na produkcję WYŁĄCZNIE tędy: ręczny start (workflow_dispatch) z `main`,
+# potem „Approve" tj w Environment `production-db`. Bazy dev projekt nie ma, więc nie ma joba dev.
+#
+# Wymagane raz w GitHub → Settings → Environments → `production-db`:
+#   - Required reviewers: tj;  Deployment branches: tylko `main`;
+#   - sekret PROD_DB_URL (session pooler) — NIGDY jako sekret repozytorium.
+# Repo jest publiczne: logi czyta każdy, dlatego części adresu bazy są maskowane.
+# Sekret trafia tylko do kroków, które go używają, a nie do akcji checkout/setup-cli.
+#
+# Bezpiecznik: pusta historia migracji na produkcji zatrzymuje przebieg. Bez niego CLI
+# próbowałoby odtworzyć wszystkie migracje od zera na działającej bazie.
+name: Deploy DB
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-db-prod
+  cancel-in-progress: false
+
+jobs:
+  migrate-prod:
+    name: migrate-prod
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: production-db
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: supabase/setup-cli@v1
+        with:
+          version: 2.75.0
+
+      - name: Mask database address
+        env:
+          DB_URL: ${{ secrets.PROD_DB_URL }}
+        run: |
+          set -euo pipefail
+          if [ -z "$DB_URL" ]; then
+            echo "::error::PROD_DB_URL is empty in the production-db environment"
+            exit 1
+          fi
+          rest="${DB_URL#*://}"
+          userinfo="${rest%@*}"
+          hostpart="${rest##*@}"
+          pass="${userinfo#*:}"
+          pass_decoded="$(printf '%b' "${pass//%/\\x}")"
+          for part in "${userinfo%%:*}" "$pass" "$pass_decoded" "${hostpart%%[:/]*}"; do
+            if [ "${#part}" -ge 4 ]; then echo "::add-mask::$part"; fi
+          done
+
+      - name: "Guard: production has a migration history"
+        env:
+          DB_URL: ${{ secrets.PROD_DB_URL }}
+        run: |
+          set -euo pipefail
+          supabase migration list --db-url "$DB_URL" > list.out 2>&1 || { cat list.out; exit 1; }
+          cat list.out
+          applied="$(sed 's/│/|/g' list.out | awk -F'|' '$2 ~ /^[[:space:]]*[0-9]+[[:space:]]*$/ {n++} END {print n+0}')"
+          if [ "$applied" -eq 0 ]; then
+            echo "::error::migration history on production is empty (or unreadable) — refusing to push"
+            exit 1
+          fi
+          echo "migrations recorded on production: $applied"
+
+      - name: Dry run
+        env:
+          DB_URL: ${{ secrets.PROD_DB_URL }}
+        run: supabase db push --db-url "$DB_URL" --dry-run
+
+      - name: Push migrations
+        env:
+          DB_URL: ${{ secrets.PROD_DB_URL }}
+        run: supabase db push --db-url "$DB_URL" --yes
+
+      - name: Migration list after push
+        env:
+          DB_URL: ${{ secrets.PROD_DB_URL }}
+        run: supabase migration list --db-url "$DB_URL"
